@@ -59,8 +59,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    ports:
-      - "15432:5432"
     networks:
       - audiovault-network
 
@@ -76,8 +74,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
-    ports:
-      - "16379:6379"
     networks:
       - audiovault-network
 
