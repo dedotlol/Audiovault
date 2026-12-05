@@ -629,7 +629,7 @@ async def test_resolve_deezer_url_uses_catalog_metadata_when_file_tags_are_wrong
     track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
     with (
         patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
-        patch.object(dm, "_resolve_youtube_search", new_callable=AsyncMock) as search,
+        patch.object(dm, "_resolve_deezer_youtube_search", new_callable=AsyncMock) as search,
         patch("app.services.deezer_service.DeezerService") as deezer,
     ):
         get_track = deezer.return_value.get_track = AsyncMock(
@@ -640,8 +640,13 @@ async def test_resolve_deezer_url_uses_catalog_metadata_when_file_tags_are_wrong
 
     get_track.assert_awaited_once_with("3026565921")
     assert search.await_count == 2
-    search.assert_awaited_with("wifiskeleton - loser club official video")
-    assert track.metadata_content == {"deezer_recording": {"title": "loser club", "artist": "wifiskeleton"}}
+    for call in search.await_args_list:
+        recording, query = call.args
+        assert (recording.title, recording.artist) == ("loser club", "wifiskeleton")
+        assert query == "wifiskeleton - loser club official video"
+    assert track.metadata_content == {
+        "deezer_recording": {"title": "loser club", "artist": "wifiskeleton", "duration_ms": None}
+    }
     assert (track.title, track.artist) == ("Loser", "Sunday Cruise")
 
 
@@ -651,7 +656,7 @@ async def test_resolve_deezer_url_does_not_search_stale_tags_when_catalog_lookup
     track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
     with (
         patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
-        patch.object(dm, "_resolve_youtube_search", new_callable=AsyncMock) as search,
+        patch.object(dm, "_resolve_deezer_youtube_search", new_callable=AsyncMock) as search,
         patch("app.services.deezer_service.DeezerService") as deezer,
     ):
         deezer.return_value.get_track = AsyncMock(return_value=None)
@@ -659,6 +664,37 @@ async def test_resolve_deezer_url_does_not_search_stale_tags_when_catalog_lookup
             await dm._resolve_url(AsyncMock(), download)
 
     search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_match", [True, False])
+async def test_deezer_youtube_search_checks_recording_before_selecting_result(dm, has_match):
+    download = MagicMock(source="deezer", track_id="tid", retry_count=0)
+    track = MagicMock(
+        deezer_id="3026565921",
+        metadata_content={
+            "deezer_recording": {"title": "loser club", "artist": "wifiskeleton", "duration_ms": 81_000},
+        },
+    )
+    results = [
+        {"id": "pEnGrOGNa8A", "title": "Loser", "artist": "Sunday Cruise", "duration_ms": 195_000},
+        {"id": "qwerty12345", "title": "loser club", "artist": "wifiskeleton", "duration_ms": 195_000},
+    ]
+    if has_match:
+        results.append(
+            {"id": "26c4pdx7RN0", "title": "loser club", "artist": "wifiskeleton, aeter", "duration_ms": 82_000},
+        )
+    with (
+        patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
+        patch("app.services.download_manager.YouTubeService") as youtube,
+    ):
+        youtube.return_value.search.return_value = results
+        if has_match:
+            url = await dm._resolve_url(AsyncMock(), download)
+            assert url == "https://www.youtube.com/watch?v=26c4pdx7RN0"
+        else:
+            with pytest.raises(ValueError, match="matching YouTube Music recording"):
+                await dm._resolve_url(AsyncMock(), download)
 
 
 @pytest.mark.asyncio

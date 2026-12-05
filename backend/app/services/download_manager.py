@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -778,6 +779,30 @@ class DownloadManager:
             logger.warning("YouTube Music fallback search failed for %s: %s", sanitize_log(query), e)
         return f"ytsearch1:{query}"
 
+    async def _resolve_deezer_youtube_search(self, recording: SimpleNamespace, fallback_query: str) -> str:
+        def normalize(text: str) -> str:
+            return re.sub(r"[\W_]+", " ", text.casefold().replace("'", "").replace("’", "")).strip()
+
+        title = normalize(recording.title)
+        artist = normalize(recording.artist)
+        search = YouTubeService().search
+        clean_query = f"{recording.artist} {recording.title}"
+        for query in dict.fromkeys((clean_query, fallback_query)):
+            results = await asyncio.to_thread(search, query, 10, "song")
+            for result in results:
+                if not result.get("id") or normalize(result.get("title") or "") != title:
+                    continue
+                credits = result.get("artist") or ""
+                if artist != normalize(credits) and artist not in {
+                    normalize(credit) for credit in re.split(r"[,，·&]", credits)
+                }:
+                    continue
+                duration_ms = result.get("duration_ms")
+                if recording.duration_ms and duration_ms and abs(recording.duration_ms - duration_ms) > 5000:
+                    continue
+                return f"https://www.youtube.com/watch?v={result['id']}"
+        raise ValueError("Could not find a matching YouTube Music recording for Deezer")
+
     @staticmethod
     def _deezer_recording(track: Track) -> dict | None:
         metadata = track.metadata_content
@@ -793,7 +818,9 @@ class DownloadManager:
         if source == "deezer" and track is not None:
             recording = self._deezer_recording(track)
             if recording:
-                return SimpleNamespace(title=recording["title"], artist=recording["artist"])
+                return SimpleNamespace(
+                    title=recording["title"], artist=recording["artist"], duration_ms=recording.get("duration_ms")
+                )
         return track
 
     async def _resolve_url(self, db: AsyncSession, download: Download) -> str:
@@ -815,7 +842,11 @@ class DownloadManager:
             metadata = track_info.metadata_content
             track_info.metadata_content = {
                 **(metadata if isinstance(metadata, dict) else {}),
-                "deezer_recording": {"title": catalog["title"], "artist": catalog["artist"]},
+                "deezer_recording": {
+                    "title": catalog["title"],
+                    "artist": catalog["artist"],
+                    "duration_ms": catalog.get("duration_ms"),
+                },
             }
 
         recording = self._search_recording(download.source, track_info)
@@ -826,6 +857,8 @@ class DownloadManager:
         value = instruction.get("value")
 
         if resp_type == "yt_search":
+            if isinstance(recording, SimpleNamespace):
+                return await self._resolve_deezer_youtube_search(recording, str(value))
             return await self._resolve_youtube_search(str(value))
         if resp_type == "sc_search":
             return f"scsearch1:{value}"
@@ -834,6 +867,8 @@ class DownloadManager:
         if resp_type == "direct_soundcloud":
             return self._resolve_direct_soundcloud(download, track_info)
         if resp_type == "none" and recording:
+            if isinstance(recording, SimpleNamespace):
+                return await self._resolve_deezer_youtube_search(recording, f"{recording.artist} - {recording.title}")
             return f"ytsearch1:{recording.artist} - {recording.title}"
         return ""
 
