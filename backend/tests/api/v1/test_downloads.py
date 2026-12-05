@@ -162,3 +162,52 @@ async def test_deezer_shared_isrc_keeps_distinct_recordings(db_session):
     assert (track.title, track.artist, track.deezer_id, track.isrc) == ("ending", "DRGBEATZ", "4273421042", None)
     await db_session.refresh(existing)
     assert (existing.title, existing.deezer_id, existing.isrc) == ("Sinister", "3901649961", isrc)
+
+
+@pytest.mark.asyncio
+async def test_verified_spotify_track_can_queue_when_worker_catalog_is_unavailable(
+    client, admin_token_headers, db_session
+):
+    spotify_id = "74csUZcmoVhUiHW0hHVKHk"
+    recording = {
+        "title": "North Pole Cynnmixx - Slowed + Bass Boosted",
+        "artist": "nucrefederick",
+        "duration_ms": 87539,
+    }
+    with (
+        patch(
+            "app.services.spotify_service.spotify_service.get_track", new_callable=AsyncMock, return_value=None,
+        ) as upstream,
+        patch(
+            "app.services.download_manager.download_manager.add_download",
+            new_callable=AsyncMock,
+            return_value={"status": "queued"},
+        ) as queue,
+    ):
+        response = await client.post(
+            "/api/v1/downloads/add",
+            json={"track_id": spotify_id, "source": "spotify", "spotify_recording": recording},
+            headers=admin_token_headers,
+        )
+        assert response.status_code == 200
+        upstream.assert_not_awaited()
+
+    track = await db_session.scalar(select(Track).where(Track.spotify_id == spotify_id))
+    assert track is not None
+    queue.assert_awaited_once()
+    assert queue.await_args.args[2].track_id == track.id
+    assert track.metadata_content["spotify_recording"] == recording
+
+
+@pytest.mark.asyncio
+async def test_regular_users_cannot_supply_spotify_recording_metadata(client, normal_user_token_headers):
+    response = await client.post(
+        "/api/v1/downloads/add",
+        json={
+            "track_id": "74csUZcmoVhUiHW0hHVKHk",
+            "source": "spotify",
+            "spotify_recording": {"title": "Unverified title", "artist": "Unverified artist", "duration_ms": 2000},
+        },
+        headers=normal_user_token_headers,
+    )
+    assert response.status_code == 403

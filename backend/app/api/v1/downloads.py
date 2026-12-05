@@ -1,10 +1,11 @@
 import logging
 import os
+import re
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
@@ -196,10 +197,17 @@ async def _resolve_track_to_local_id(db: AsyncSession, track_id_str: str, source
     return await resolver(db, track_id_str)
 
 
+class SpotifyRecording(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    artist: str = Field(min_length=1, max_length=500)
+    duration_ms: int = Field(ge=0, le=3_600_000)
+
+
 class DownloadRequest(BaseModel):
     track_id: str  # Changed from UUID to str to support external IDs
     source: str
     playlist_name: str | None = None
+    spotify_recording: SpotifyRecording | None = None
 
 
 class TrackResponse(BaseModel):
@@ -209,13 +217,36 @@ class TrackResponse(BaseModel):
     image_url: str | None = None
 
 
+async def _resolve_verified_spotify_recording(db: AsyncSession, track_id: str, recording: SpotifyRecording) -> UUID:
+    from app.models.track import Track
+
+    fields = recording.model_dump()
+    try:
+        async with db.begin_nested():
+            track = await _ensure_track_in_db(db, {**fields, "id": track_id}, "spotify")
+    except IntegrityError:
+        track = await db.scalar(select(Track).where(Track.spotify_id == track_id))
+        if track is None:
+            raise
+
+    track.metadata_content = {**(track.metadata_content or {}), "spotify_recording": fields}
+    return track.id
+
+
 @router.post("/add", responses={404: {"description": "Not found"}, 400: {"description": "Bad request"}})
 async def add_download(
     request: DownloadRequest,
     current_user: Annotated[User, Depends(get_current_active_user)] = ...,
     db: Annotated[AsyncSession, Depends(get_db)] = ...,
 ):
-    local_track_id = await _resolve_track_to_local_id(db, request.track_id, request.source)
+    if request.spotify_recording is None:
+        local_track_id = await _resolve_track_to_local_id(db, request.track_id, request.source)
+    else:
+        if not current_user.is_admin:
+            raise HTTPException(status_code=403, detail="Only administrators can supply Spotify recording metadata")
+        if request.source != "spotify" or not re.fullmatch(r"[A-Za-z0-9]{22}", request.track_id):
+            raise HTTPException(status_code=400, detail="Verified metadata requires a Spotify track ID")
+        local_track_id = await _resolve_verified_spotify_recording(db, request.track_id, request.spotify_recording)
 
     download_data = DownloadCreate(
         track_id=local_track_id,

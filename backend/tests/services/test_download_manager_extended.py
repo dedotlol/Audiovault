@@ -629,7 +629,7 @@ async def test_resolve_deezer_url_uses_catalog_metadata_when_file_tags_are_wrong
     track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
     with (
         patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
-        patch.object(dm, "_resolve_deezer_youtube_search", new_callable=AsyncMock) as search,
+        patch.object(dm, "_resolve_catalog_youtube_search", new_callable=AsyncMock) as search,
         patch("app.services.deezer_service.DeezerService") as deezer,
     ):
         get_track = deezer.return_value.get_track = AsyncMock(
@@ -656,7 +656,7 @@ async def test_resolve_deezer_url_does_not_search_stale_tags_when_catalog_lookup
     track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
     with (
         patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
-        patch.object(dm, "_resolve_deezer_youtube_search", new_callable=AsyncMock) as search,
+        patch.object(dm, "_resolve_catalog_youtube_search", new_callable=AsyncMock) as search,
         patch("app.services.deezer_service.DeezerService") as deezer,
     ):
         deezer.return_value.get_track = AsyncMock(return_value=None)
@@ -695,6 +695,34 @@ async def test_deezer_youtube_search_checks_recording_before_selecting_result(dm
         else:
             with pytest.raises(ValueError, match="matching YouTube Music recording"):
                 await dm._resolve_url(AsyncMock(), download)
+
+
+@pytest.mark.asyncio
+async def test_spotify_youtube_search_keeps_the_verified_remix_version(dm):
+    download = MagicMock(source="spotify", track_id="tid", retry_count=0)
+    track = MagicMock(
+        metadata_content={
+            "spotify_recording": {
+                "title": "North Pole Cynnmixx - Slowed + Bass Boosted",
+                "artist": "nucrefederick",
+                "duration_ms": 87_539,
+            },
+        },
+    )
+    with (
+        patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
+        patch("app.services.download_manager.YouTubeService") as youtube,
+    ):
+        youtube.return_value.search.return_value = [
+            {"id": "2VPN4qBePcE", "title": "North Pole (Cynnmixx)", "artist": "prodbyCyn", "duration_ms": 105_000},
+            {
+                "id": "afrP4wYmPKM",
+                "title": "North Pole Cynnmixx (Slowed + Bass Boosted)",
+                "artist": "nucrefederick",
+                "duration_ms": 88_000,
+            },
+        ]
+        assert await dm._resolve_url(AsyncMock(), download) == "https://www.youtube.com/watch?v=afrP4wYmPKM"
 
 
 @pytest.mark.asyncio
