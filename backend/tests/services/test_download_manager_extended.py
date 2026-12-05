@@ -623,6 +623,45 @@ def test_cleanup_empty_directory_traversal_rejected(dm, tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_resolve_deezer_url_uses_catalog_metadata_when_file_tags_are_wrong(dm):
+    db = AsyncMock()
+    download = MagicMock(source="deezer", track_id="tid", retry_count=0)
+    track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
+    with (
+        patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
+        patch.object(dm, "_resolve_youtube_search", new_callable=AsyncMock) as search,
+        patch("app.services.deezer_service.DeezerService") as deezer,
+    ):
+        get_track = deezer.return_value.get_track = AsyncMock(
+            return_value={"title": "loser club", "artist": "wifiskeleton"},
+        )
+        await dm._resolve_url(db, download)
+        await dm._resolve_url(db, download)
+
+    get_track.assert_awaited_once_with("3026565921")
+    assert search.await_count == 2
+    search.assert_awaited_with("wifiskeleton - loser club official video")
+    assert track.metadata_content == {"deezer_recording": {"title": "loser club", "artist": "wifiskeleton"}}
+    assert (track.title, track.artist) == ("Loser", "Sunday Cruise")
+
+
+@pytest.mark.asyncio
+async def test_resolve_deezer_url_does_not_search_stale_tags_when_catalog_lookup_fails(dm):
+    download = MagicMock(source="deezer", track_id="tid", retry_count=0)
+    track = MagicMock(deezer_id="3026565921", title="Loser", artist="Sunday Cruise", metadata_content={})
+    with (
+        patch.object(dm, "get_track_info", new_callable=AsyncMock, return_value=track),
+        patch.object(dm, "_resolve_youtube_search", new_callable=AsyncMock) as search,
+        patch("app.services.deezer_service.DeezerService") as deezer,
+    ):
+        deezer.return_value.get_track = AsyncMock(return_value=None)
+        with pytest.raises(ValueError, match="Deezer recording"):
+            await dm._resolve_url(AsyncMock(), download)
+
+    search.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_resolve_url_yt_search_falls_back_when_no_ytmusic_result(dm):
     db = MagicMock()
     download = MagicMock(source="spotify", track_id="tid", retry_count=0)

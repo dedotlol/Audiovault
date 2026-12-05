@@ -5,6 +5,7 @@ import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiofiles
 import yt_dlp
@@ -423,11 +424,10 @@ class DownloadManager:
                 final_filename_container = {"path": None}
 
                 progress_hook = self._create_progress_hook(download_id, download, loop, final_filename_container)
-                ydl_opts, output_template = self._get_ydl_options(download, progress_hook)
-
                 url = await self._resolve_url(db, download)
 
                 if url:
+                    ydl_opts, output_template = self._get_ydl_options(download, progress_hook)
                     await self._execute_download_task(loop, ydl_opts, url, download_id)
                     await self._handle_completion(db, download, final_filename_container, output_template)
                 else:
@@ -723,9 +723,10 @@ class DownloadManager:
         # may run against a fallback source (e.g. YouTube), where %(title)s is the
         # raw video title ("Artist - Title (Official Audio)"), not the track title.
         track = getattr(download, "track", None)
+        recording = self._search_recording(download.source, track)
         schema_map = {
-            "{artist}": self._schema_literal(getattr(track, "artist", None), "%(artist)s"),
-            "{title}": self._schema_literal(getattr(track, "title", None), "%(title)s"),
+            "{artist}": self._schema_literal(getattr(recording, "artist", None), "%(artist)s"),
+            "{title}": self._schema_literal(getattr(recording, "title", None), "%(title)s"),
             "{album}": self._schema_literal(getattr(track, "album", None), "%(album|Single)s"),
             "{id}": "%(id)s",
             "{year}": "%(release_date>%Y|Unknown)s",
@@ -777,10 +778,48 @@ class DownloadManager:
             logger.warning("YouTube Music fallback search failed for %s: %s", sanitize_log(query), e)
         return f"ytsearch1:{query}"
 
+    @staticmethod
+    def _deezer_recording(track: Track) -> dict | None:
+        metadata = track.metadata_content
+        recording = metadata.get("deezer_recording") if isinstance(metadata, dict) else None
+        if isinstance(recording, dict) and all(
+            isinstance(recording.get(field), str) and recording[field].strip()
+            for field in ("title", "artist")
+        ):
+            return recording
+        return None
+
+    def _search_recording(self, source: str | None, track: Track | None) -> Track | SimpleNamespace | None:
+        if source == "deezer" and track is not None:
+            recording = self._deezer_recording(track)
+            if recording:
+                return SimpleNamespace(title=recording["title"], artist=recording["artist"])
+        return track
+
     async def _resolve_url(self, db: AsyncSession, download: Download) -> str:
         attempt = (download.retry_count or 0) + 1
         track_info = await self.get_track_info(db, str(download.track_id)) if download.track_id else None
-        instruction = fallback_service.get_fallback_instruction(str(download.source or "unknown"), attempt, track_info)
+        if (
+            download.source == "deezer"
+            and track_info
+            and track_info.deezer_id
+            and not self._deezer_recording(track_info)
+        ):
+            from app.services.deezer_service import DeezerService
+
+            catalog = await DeezerService().get_track(track_info.deezer_id)
+            if not catalog or not catalog.get("title") or not catalog.get("artist"):
+                raise ValueError("Could not resolve Deezer recording for download")
+            # File tags reported in the queue can change after each download.
+            # Keep the requested recording separate so retries always search for it.
+            metadata = track_info.metadata_content
+            track_info.metadata_content = {
+                **(metadata if isinstance(metadata, dict) else {}),
+                "deezer_recording": {"title": catalog["title"], "artist": catalog["artist"]},
+            }
+
+        recording = self._search_recording(download.source, track_info)
+        instruction = fallback_service.get_fallback_instruction(str(download.source or "unknown"), attempt, recording)
         logger.info(f"Fallback instruction for {download.source} (Attempt {attempt}): {instruction}")
 
         resp_type = instruction.get("type")
@@ -794,8 +833,8 @@ class DownloadManager:
             return f"https://www.youtube.com/watch?v={download.track_id}"
         if resp_type == "direct_soundcloud":
             return self._resolve_direct_soundcloud(download, track_info)
-        if resp_type == "none" and track_info:
-            return f"ytsearch1:{track_info.artist} - {track_info.title}"
+        if resp_type == "none" and recording:
+            return f"ytsearch1:{recording.artist} - {recording.title}"
         return ""
 
     async def get_track_info(self, db: AsyncSession, track_id: str) -> Track | None:
