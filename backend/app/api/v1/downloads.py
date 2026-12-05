@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -51,10 +52,37 @@ async def _ensure_track_in_db(db: AsyncSession, track_data: dict, source: str):
         kwargs["isrc"] = track_data.get("isrc")
     elif source == "youtube":
         kwargs["youtube_id"] = raw_id
+    if source == "deezer":
+        return await _insert_deezer_track(db, raw_id, kwargs)
+
     track_obj = Track(**kwargs)
     db.add(track_obj)
     await db.flush()
     return track_obj
+
+
+async def _insert_deezer_track(db: AsyncSession, deezer_id: str, values: dict):
+    from app.models.track import Track
+
+    while True:
+        try:
+            async with db.begin_nested():
+                track = Track(**values)
+                db.add(track)
+                await db.flush()
+            return track
+        except IntegrityError:
+            existing = await db.scalar(select(Track).where(Track.deezer_id == deezer_id))
+            if existing is not None:
+                return existing
+
+            isrc = values.get("isrc")
+            if not isrc or await db.scalar(select(Track.id).where(Track.isrc == isrc)) is None:
+                raise
+
+            # Deezer can assign one ISRC to unrelated tracks. Keep the Deezer IDs
+            # distinct and leave the existing row and its ISRC intact.
+            values = {**values, "isrc": None}
 
 
 async def _queue_tracks(db: AsyncSession, user_id, tracks: list, source: str, playlist_name: str) -> int:

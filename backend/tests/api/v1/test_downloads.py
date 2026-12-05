@@ -137,3 +137,28 @@ async def test_resolve_deezer_track(client, admin_token_headers, db_session):
         track = result.scalar_one()
         assert track.title == "Deezer Song"
         assert track.deezer_id == "dz_456"
+
+
+@pytest.mark.asyncio
+async def test_deezer_shared_isrc_keeps_distinct_recordings(db_session):
+    from app.api.v1.downloads import _resolve_track_to_local_id
+
+    isrc = "NL9KR2495632"
+    existing = Track(title="Sinister", artist="Stu Bangas, Chino XL", deezer_id="3901649961", isrc=isrc)
+    db_session.add(existing)
+    await db_session.commit()
+
+    with patch("app.services.deezer_service.DeezerService") as mock_deezer:
+        fetch_track = mock_deezer.return_value.get_track = AsyncMock(
+            return_value={"title": "ending", "artist": "DRGBEATZ", "duration_ms": 208000, "isrc": isrc}
+        )
+        track_id = await _resolve_track_to_local_id(db_session, "4273421042", "deezer")
+        assert await _resolve_track_to_local_id(db_session, "4273421042", "deezer") == track_id
+        fetch_track.assert_awaited_once_with("4273421042")
+
+    track = await db_session.get(Track, track_id)
+    assert track is not None
+    assert track.id != existing.id
+    assert (track.title, track.artist, track.deezer_id, track.isrc) == ("ending", "DRGBEATZ", "4273421042", None)
+    await db_session.refresh(existing)
+    assert (existing.title, existing.deezer_id, existing.isrc) == ("Sinister", "3901649961", isrc)
