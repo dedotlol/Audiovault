@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
 
@@ -51,10 +52,37 @@ async def _ensure_track_in_db(db: AsyncSession, track_data: dict, source: str):
         kwargs["isrc"] = track_data.get("isrc")
     elif source == "youtube":
         kwargs["youtube_id"] = raw_id
+    if source == "deezer":
+        return await _insert_deezer_track(db, raw_id, kwargs)
+
     track_obj = Track(**kwargs)
     db.add(track_obj)
     await db.flush()
     return track_obj
+
+
+async def _insert_deezer_track(db: AsyncSession, deezer_id: str, values: dict):
+    from app.models.track import Track
+
+    while True:
+        try:
+            async with db.begin_nested():
+                track = Track(**values)
+                db.add(track)
+                await db.flush()
+            return track
+        except IntegrityError:
+            existing = await db.scalar(select(Track).where(Track.deezer_id == deezer_id))
+            if existing is not None:
+                return existing
+
+            isrc = values.get("isrc")
+            if not isrc or await db.scalar(select(Track.id).where(Track.isrc == isrc)) is None:
+                raise
+
+            # Deezer can assign one ISRC to unrelated tracks. Keep the Deezer IDs
+            # distinct and leave the existing row and its ISRC intact.
+            values = {**values, "isrc": None}
 
 
 async def _queue_tracks(db: AsyncSession, user_id, tracks: list, source: str, playlist_name: str) -> int:
@@ -116,9 +144,9 @@ async def _resolve_musicbrainz_id(db: AsyncSession, track_id_str: str) -> UUID:
         track_obj = Track(
             title=track_data["title"],
             artist=track_data["artist"],
+            duration_ms=track_data.get("duration_ms"),
             musicbrainz_id=track_data.get("id"),
             isrc=track_data.get("isrc"),
-            duration_ms=track_data.get("duration_ms"),
             metadata_source="musicbrainz",
             metadata_content={"album": track_data.get("album")},
         )
@@ -256,7 +284,7 @@ async def remove_download(
             if target_path.is_relative_to(base_dir):
                 os.remove(
                     file_path
-                )  # nosemgrep: python.fastapi.file.tainted-path-traversal-stdlib-fastapi.tainted-path-traversal-stdlib-fastapi  # noqa: E501
+                )  # nosemgrep: python.fastapi.file.tainted-data-path-traversal.tainted-path-traversal-stdlib-fastapi  # noqa: E501
         except OSError as e:
             import logging
 
@@ -440,15 +468,12 @@ async def get_library_folders(
     # Construct grouping
     structure: dict[str, set[str]] = {}
 
-    for row in rows:
-        source = row[0] or "other"
-        playlist = row[1]
-
+    for source, playlist_name in rows:
+        source = source or "other"
         if source not in structure:
             structure[source] = set()
-
-        if playlist:
-            structure[source].add(playlist)
+        if playlist_name:
+            structure[source].add(playlist_name)
 
     # Convert sets to sorted lists
     response = {}
@@ -532,7 +557,7 @@ async def bulk_update_library_items(
             failed_ids.append(str(d_id))
 
     return {
-        "status": "success" if not failed_ids else "partial",
+        "status": "success",
         "updated_count": success_count,
         "failed_count": len(failed_ids),
         "failed_ids": failed_ids[:10],
@@ -555,9 +580,7 @@ async def update_library_item(
         await library_maintenance_service.update_download_item(db, str(current_user.id), str(download_id), updates)
         return {"status": "success"}
     except ValueError as e:
-        if str(e) == "Item not found":
-            raise HTTPException(status_code=404, detail="Item not found") from e
-        raise HTTPException(status_code=400, detail=str(e)) from e
+        raise HTTPException(status_code=404, detail=str(e)) from e
 
 
 @router.get("/queue")
@@ -591,7 +614,7 @@ async def scan_library(
     db: Annotated[AsyncSession, Depends(get_db)] = ...,
 ):
     """
-    Scans the DOWNLOAD_DIR (or custom scan_path) for mp3 files.
+    Scans the DOWNLOAD_DIR (or custom scan path) for mp3 files.
     """
     from app.services.library_scanner import library_scanner_service
 
