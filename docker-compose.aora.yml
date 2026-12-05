@@ -1,0 +1,95 @@
+# Use this Compose file with the existing Aora AudioVault Coolify resource.
+# Its project name scopes the existing database, cache, Redis and downloads volumes.
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: audiovault-backend
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    volumes:
+      - audiovault-downloads:/downloads
+      - audiovault-cache-clean-20261015:/cache
+      - /home/ubuntu/www.youtube.com_cookies.txt:/run/secrets/youtube-cookies.txt:ro
+      # No code mounts in production
+    ports:
+      - "8001:8000"
+      - "9900:9900"
+    env_file:
+      - .env
+    environment:
+      - "DATABASE_URL=postgresql+asyncpg://postgres:${AUDIOVAULT_DB_PASSWORD:?Set AUDIOVAULT_DB_PASSWORD in Coolify}@db:5432/audiovault"
+      - "REDIS_URL=redis://:${AUDIOVAULT_REDIS_PASSWORD:?Set AUDIOVAULT_REDIS_PASSWORD in Coolify}@redis:6379/0"
+      - ALLOWED_HOSTS=*
+      - BACKEND_CORS_ORIGINS=${BACKEND_CORS_ORIGINS:-http://localhost:2137}
+      - ENVIRONMENT=production
+      - YTDLP_COOKIES_FILE=/run/secrets/youtube-cookies.txt
+      - TIMEZONE=${TIMEZONE:-UTC}
+      - TZ=${TIMEZONE:-UTC}
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      audiovault-network:
+        aliases:
+          - aora-audiovault-backend
+
+  frontend:
+    image: bl4nk404/audiovault-frontend:latest
+    container_name: audiovault-frontend
+    restart: unless-stopped
+    ports:
+      - "2137:8080"
+    depends_on:
+      - backend
+    networks:
+      - audiovault-network
+
+  db:
+    image: public.ecr.aws/docker/library/postgres:16-alpine
+    container_name: audiovault-db
+    restart: always
+    volumes:
+      - audiovault-db-data-clean-20261015:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_USER=postgres
+      - "POSTGRES_PASSWORD=${AUDIOVAULT_DB_PASSWORD:?Set AUDIOVAULT_DB_PASSWORD in Coolify}"
+      - POSTGRES_DB=audiovault
+      - TZ=${TIMEZONE:-UTC}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - audiovault-network
+
+  redis:
+    image: public.ecr.aws/docker/library/redis:8-alpine
+    container_name: audiovault-redis
+    restart: always
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${AUDIOVAULT_REDIS_PASSWORD:?Set AUDIOVAULT_REDIS_PASSWORD in Coolify}"]
+    environment:
+      - "REDIS_PASSWORD=${AUDIOVAULT_REDIS_PASSWORD:?Set AUDIOVAULT_REDIS_PASSWORD in Coolify}"
+    volumes:
+      - audiovault-redis-data-clean-20261015:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$${REDIS_PASSWORD} redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - audiovault-network
+
+networks:
+  audiovault-network:
+    driver: bridge
+
+volumes:
+  audiovault-db-data-clean-20261015:
+  audiovault-redis-data-clean-20261015:
+  audiovault-cache-clean-20261015:
+  audiovault-downloads:
